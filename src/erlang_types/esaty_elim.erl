@@ -65,10 +65,10 @@ body(both, _L, _U) -> keep.
 
 % The polarities at which the variables occur in the given types: a variable
 % is pos if every type taken at pos grows with it and every type taken at neg
-% shrinks. Follows the representation: a node is a BDD over variables with
-% type records as leaves, a record holds BDDs over tuple and arrow atoms, and
-% the atoms hold nodes. The negative edge of a BDD node and the domains of an
-% arrow flip the polarity.
+% shrinks. Follows the representation: a node is a BDD over variables, its
+% leaves are BDDs over nominal tags, their leaves are type records, a record
+% holds BDDs over tuple and arrow atoms, and the atoms hold nodes. The
+% negative edge of a BDD node and the domains of an arrow flip the polarity.
 -type acc() :: {#{{ty(), polarity()} => []}, occurrences()}.
 
 -spec polarities([{ty(), polarity()}]) -> occurrences().
@@ -90,9 +90,9 @@ node(T, P, Acc = {Visited, Occs}) ->
 atom_at(Pos, Neg, Empty, Any, P) ->
     [P || Pos =/= Empty, Neg =/= Any] ++ [flip(P) || Neg =/= Empty, Pos =/= Any].
 
-% a BDD over variables; its leaves are type records
+% a BDD over variables; its leaves are BDDs over nominal tags
 -spec variables(dnf_ty_variable:type(), polarity(), acc()) -> acc().
-variables({leaf, Rec}, P, Acc) -> record(Rec, P, Acc);
+variables({leaf, Nominal}, P, Acc) -> nominals(Nominal, P, Acc);
 variables({node, V, Pos, Neg}, P, {Visited, Occs}) ->
     At = atom_at(Pos, Neg, dnf_ty_variable:empty(), dnf_ty_variable:any(), P),
     Occs1 = lists:foldl(fun(Q, O) -> occurs(V, Q, O) end, Occs, At),
@@ -101,6 +101,11 @@ variables({node, V, Pos, Neg}, P, {Visited, Occs}) ->
 -spec occurs(variable(), polarity(), occurrences()) -> occurrences().
 occurs(V, P, Occs) ->
     maps:update_with(V, fun(P0) when P0 =:= P -> P; (_) -> both end, P, Occs).
+
+% a BDD over nominal tags; a tag holds no variable, the leaves are type records
+-spec nominals(dnf_ty_nominal:type(), polarity(), acc()) -> acc().
+nominals({leaf, Rec}, P, Acc) -> record(Rec, P, Acc);
+nominals({node, _Tag, Pos, Neg}, P, Acc) -> nominals(Neg, P, nominals(Pos, P, Acc)).
 
 -spec record(ty_rec:type(), polarity(), acc()) -> acc().
 record(any, _P, Acc) -> Acc;

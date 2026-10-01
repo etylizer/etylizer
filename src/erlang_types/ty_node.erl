@@ -153,7 +153,7 @@ force_load(Reference = {node, Id}, Node) ->
   % update counter
   CurrentId = ets:update_counter(?ID, id, 0),
   case CurrentId < Id of
-    true -> 
+    true ->
       ets:update_counter(?ID, id, (Id - CurrentId + 1));
     _ -> ok
   end,
@@ -640,10 +640,10 @@ learn_nogood(Ty, Fixed, Reads) ->
 
 %% The minimized DNF lines of a node, cached: SaTy walks them on every
 %% activation of the node.
--spec lines(type()) -> [{[variable()], [variable()], ty_rec:type()}].
+-spec lines(type()) -> [{[variable()], [variable()], dnf_ty_nominal:type()}].
 lines(Ty) ->
   case ets:lookup(?LINECACHE, Ty) of
-    [{_, Lines}] -> ?assert_type(Lines, [{[variable()], [variable()], ty_rec:type()}]);
+    [{_, Lines}] -> ?assert_type(Lines, [{[variable()], [variable()], dnf_ty_nominal:type()}]);
     _ ->
       Lines = dnf_ty_variable:minimize_dnf(load(Ty)),
       ets:insert(?LINECACHE, [{Ty, Lines}]),

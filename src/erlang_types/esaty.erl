@@ -675,31 +675,66 @@ empty_node(T, Path, St = #state{fixed = Fixed, bounds = C, cache = Cache, epoch 
 %% it is a dead line, which goes first since it fails on its own; otherwise
 %% it is the lines of its structured components, each a tuple, function or
 %% map line.
+%% The leaf of a variable line is not a type record but a BDD over nominal
+%% tags with type records as leaves (dnf_ty_nominal), so a constructor line
+%% is the conjunction of the records of that BDD's lines.
+-type variable_dnf_line() :: {[variable()], [variable()], dnf_ty_nominal:type()}.
 -type component() :: {tuple_line, tuple_dnf_line()} | {fun_line, function_dnf_line()} | {map_line, map_dnf_line()}.
 -type tuple_dnf_line() :: {[ty_tuple:type()], [ty_tuple:type()], ty_bool:type()}.
 -type function_dnf_line() :: {[ty_function:type()], [ty_function:type()], ty_bool:type()}.
 -type map_dnf_line() :: {[ty_map:type()], [ty_map:type()], ty_bool:type()}.
 -type prepared() :: dead | {constructors, integer(), [component()]}
                   | {upper, variable(), ty:type()} | {lower, variable(), ty:type()}.
--spec prepare([{[variable()], [variable()], ty_rec:type()}], monomorphic_variables()) -> [prepared()].
+-spec prepare([variable_dnf_line()], monomorphic_variables()) -> [prepared()].
 prepare(Lines, Fixed) ->
   Prepared = [prepare_line(L, Fixed) || L <- Lines],
   {Dead, Rest} = lists:partition(fun(dead) -> true; (_) -> false end, Prepared),
   {Constructors, Bounds} = lists:partition(fun({constructors, _, _}) -> true; (_) -> false end, Rest),
   Dead ++ Constructors ++ Bounds.
 
--spec prepare_line({[variable()], [variable()], ty_rec:type()}, monomorphic_variables()) -> prepared().
-prepare_line({[], [], Leaf}, _Fixed) -> prepare_constructors(Leaf);
+-spec prepare_line(variable_dnf_line(), monomorphic_variables()) -> prepared().
+prepare_line({[], [], Leaf}, _Fixed) -> prepare_nominal(Leaf);
 prepare_line({P, N, Leaf}, Fixed) ->
   case dnf_ty_variable:smallest(P, N, Fixed) of
     {{pos, V}, _} -> {upper, V, ty_node:make(dnf_ty_variable:single(true, P -- [V], N, Leaf))};
     {{neg, V}, _} -> {lower, V, ty_node:make(dnf_ty_variable:single(false, P, N -- [V], Leaf))};
-    {{{delta, _}, _}, _} -> prepare_constructors(Leaf)
+    {{{delta, _}, _}, _} -> prepare_nominal(Leaf)
   end.
 
--spec prepare_constructors(ty_rec:type()) -> prepared().
+%% The nominal leaf of a variable line is empty when each of its lines is: a
+%% line whose tags make it empty asks for nothing, any other line asks for
+%% its record to be empty (dnf_ty_nominal:normalize_line). The lines are a
+%% conjunction, so their components are one constructor goal, and one dead
+%% record makes all of it dead.
+-spec prepare_nominal(dnf_ty_nominal:type()) -> prepared().
+prepare_nominal(Leaf) ->
+  Records = [Rec || {Pos, Neg, Rec} <- dnf_ty_nominal:minimize_dnf(Leaf), not nominal_tags_empty(Pos, Neg)],
+  case prepare_records(Records, []) of
+    dead -> dead;
+    {ok, Components} -> {constructors, erlang:unique_integer([positive]), Components}
+  end.
+
+%% Whether the tags of a nominal line make it empty whatever its record is:
+%% the line with the record of all values is empty. This is the test of
+%% dnf_ty_nominal:nominal_line_is_compatible/2, which is not exported.
+-spec nominal_tags_empty([ty_nominal:type()], [ty_nominal:type()]) -> boolean().
+nominal_tags_empty([], []) -> false;
+nominal_tags_empty(Pos, Neg) ->
+  Tags = [dnf_ty_nominal:singleton(A) || A <- Pos] ++ [dnf_ty_nominal:negated_singleton(A) || A <- Neg],
+  {Empty, _} = dnf_ty_nominal:is_empty(lists:foldl(fun dnf_ty_nominal:intersect/2, dnf_ty_nominal:any(), Tags), #{}),
+  Empty.
+
+-spec prepare_records([ty_rec:type()], [component()]) -> dead | {ok, [component()]}.
+prepare_records([], Acc) -> {ok, Acc};
+prepare_records([Rec | Records], Acc) ->
+  case prepare_constructors(Rec) of
+    dead -> dead;
+    {ok, Components} -> prepare_records(Records, Acc ++ Components)
+  end.
+
+-spec prepare_constructors(ty_rec:type()) -> dead | {ok, [component()]}.
 prepare_constructors(any) -> dead;
-prepare_constructors(empty) -> {constructors, erlang:unique_integer([positive]), []};
+prepare_constructors(empty) -> {ok, []};
 prepare_constructors(TyRec) ->
   case basic_empty(TyRec) of
     false -> dead;
@@ -714,7 +749,7 @@ prepare_constructors(TyRec) ->
         [{fun_line, L} || {_Arity, D} <- lists:sort(maps:to_list(FunArities)), L <- dnf_ty_function:minimize_dnf(D)] ++
         [{fun_line, L} || L <- dnf_ty_function:minimize_dnf(FunDefault)] ++
         [{map_line, L} || L <- dnf_ty_map:minimize_dnf(ty_rec:pi(TyRec, dnf_ty_map))],
-      {constructors, erlang:unique_integer([positive]), Components}
+      {ok, Components}
   end.
 
 %% A type all of whose variables are monomorphic is a constant for tallying:
