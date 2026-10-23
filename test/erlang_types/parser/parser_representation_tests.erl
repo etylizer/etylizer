@@ -221,3 +221,13 @@ parse_consed_self_ref_nosymtab_test() ->
         {tuple, [{list, tnamed(expr)},
                  {union, [{nonempty_list, tnamed(expr)}, {empty_list}]}]}}
     }).
+
+reparse_mu_test() ->
+  global_state:with_new_state(fun() ->
+    X = {mu_var, 'X'},
+    L = {mu, X, u([{list, tint()}, {cons, tatom(), X}])},
+    Ty = ty_parser:parse(L),
+    Ty2 = ty_parser:parse(u([L, tatom()])),
+    true = Ty2 =:= ty_node:union(Ty, ty_parser:parse(tatom())),
+    ok
+  end).
