@@ -221,3 +221,38 @@ parse_consed_self_ref_nosymtab_test() ->
         {tuple, [{list, tnamed(expr)},
                  {union, [{nonempty_list, tnamed(expr)}, {empty_list}]}]}}
     }).
+
+% a mu parsed again outside the queue reuses its node; the list in its body
+% expands to a mu with a fresh name, converting the body again gave another record
+reparse_mu_test() ->
+  global_state:with_new_state(fun() ->
+    X = {mu_var, 'X'},
+    L = {mu, X, u([{list, tint()}, {cons, tatom(), X}])},
+    Ty = ty_parser:parse(L),
+    Ty2 = ty_parser:parse(u([L, tatom()])),
+    true = Ty2 =:= ty_node:union(Ty, ty_parser:parse(tatom())),
+    ok
+  end).
+
+% X is the same nameless mu in t(a) and t(b), below a different Z. The terms
+% that mention X must not share a node across the two parses.
+% Z = [] | {Tag, X},  X = {Z, Y},  Y = [] | {X, Y}
+nested_mu_other_outer_binder_test() ->
+  Z = {mu_var, 'Z'}, X = {mu_var, 'X'}, Y = {mu_var, 'Y'},
+  T = fun(Tag) ->
+    {mu, Z, u({empty_list}, {tuple, [b(Tag),
+      {mu, X, {tuple, [Z, {mu, Y, u({empty_list}, {tuple, [X, Y]})}]}}]})}
+  end,
+  % the Z reached through Y and X has the tag
+  ZTag = fun(Tag) -> u({empty_list}, {tuple, [b(Tag), tany()]}) end,
+  Bound = fun(Tag) ->
+    u({empty_list}, {tuple, [tany(), {tuple, [tany(),
+      u({empty_list}, {tuple, [{tuple, [ZTag(Tag), tany()]}, tany()]})]}]})
+  end,
+  global_state:with_new_state(fun() ->
+    _ = ty_parser:parse(T(a)),
+    Tb = ty_parser:parse(T(b)),
+    true = ty_node:leq(Tb, ty_parser:parse(Bound(b))),
+    false = ty_node:leq(Tb, ty_parser:parse(Bound(a))),
+    ok
+  end).
