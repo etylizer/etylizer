@@ -40,7 +40,10 @@
   empty/0,
 
   all_variables/1,
+  is_ground/2,
   substitute/2,
+
+  unify_and_define/2,
 
   force_load/2
 ]).
@@ -142,7 +145,7 @@ force_load(Reference = {node, Id}, Node) ->
   % update counter
   CurrentId = ets:update_counter(?ID, id, 0),
   case CurrentId < Id of
-    true -> 
+    true ->
       ets:update_counter(?ID, id, (Id - CurrentId + 1));
     _ -> ok
   end,
@@ -305,10 +308,16 @@ normalize(TyNode, FixedVariables) ->
 normalize(TyNode, FixedVariables, Cache) ->
   Ty = load(TyNode),
 
-  case Cache of
-    #{{Ty, FixedVariables} := Res} -> 
+  case {is_ground(TyNode, FixedVariables), Cache} of
+    % ground hand-over: nothing can be constrained, so the subtype check decides
+    {true, _} ->
+      case is_empty(TyNode) of
+        true -> {[[]], Cache};
+        false -> {[], Cache}
+      end;
+    {false, #{{Ty, FixedVariables} := Res}} -> 
       {Res, Cache};
-    _ -> 
+    {false, _} -> 
       % assume type is normalized and add to local cache
       {Result, LC_0} = dnf_ty_variable:normalize(Ty, FixedVariables, Cache#{{Ty, FixedVariables} => [[]]}),
 
@@ -330,6 +339,16 @@ normalize(TyNode, FixedVariables, Cache) ->
           {Normalized, Cache#{{Ty, FixedVariables} => Normalized}}
       end
   end.
+
+% A type whose variables are all monomorphic is ground for tallying: normalizing it
+% yields [[]] if it is empty and [] otherwise. The subtype check gives the same answer,
+% because it ignores variables (dnf_ty_variable:is_empty_line/2) and normalization
+% drops the monomorphic variables of a line that has no polymorphic ones
+% (dnf_ty_variable:normalize_line/3).
+% all_variables/1 is not cached, it walks everything reachable from the type.
+-spec is_ground(type(), monomorphic_variables()) -> boolean().
+is_ground(TyNode, FixedVariables) ->
+  lists:all(fun(V) -> maps:is_key(V, FixedVariables) end, sets:to_list(all_variables(TyNode))).
 
 -spec unparse(type(), ST) -> {ast_ty(), ST} when ST :: unparse_cache().
 unparse(Node = {node, Id}, Cache) -> 
@@ -411,17 +430,23 @@ do_substitute(Node, Sigma) ->
       StartRef = maps:get(Node, Placeholders),
       % Topological define-with-consing. Without this, every call would leak
       % fresh ty_node IDs that already exist globally, defeating consing.
-      unify_and_define(StartRef, Bodies0)
+      {FinalRef, _Remap} = unify_and_define(StartRef, Bodies0),
+      FinalRef
   end.
 
-% Returns the consed/defined ty_node for StartRef after reusing globally
-% consed nodes (and run-local equivalents) wherever possible.
--spec unify_and_define(type(), #{type() => type_descriptor()}) -> type().
+% Hash-cons + define a whole (possibly cyclic) group of pre-allocated nodes in
+% one shot, reusing globally consed nodes (and run-local equivalents) wherever
+% possible. Returns {CanonicalStartRef, Remap}, where Remap maps every input
+% reference in Bodies to the canonical node it became (identity for survivors,
+% the existing node for redirected ones). Shared with ty_parser, which uses the
+% remap to update its term cache.
+-spec unify_and_define(type(), #{type() => type_descriptor()}) ->
+    {type(), #{type() => type()}}.
 unify_and_define(StartRef, Bodies) ->
   {DefineOrder, RevGraph} = topo_sccs(Bodies),
-  {FinalStartRef, FinalBodies} = consing_pass(DefineOrder, RevGraph, StartRef, Bodies),
+  {FinalStartRef, FinalBodies, Remap} = consing_pass(DefineOrder, RevGraph, StartRef, Bodies),
   define_remaining(FinalBodies),
-  FinalStartRef.
+  {FinalStartRef, Remap}.
 
 % Build the dependency graph (only edges within Bodies; external refs need no
 % ordering), compute SCCs, and return them in reverse-topological order along
@@ -431,12 +456,9 @@ topo_sccs(Bodies) ->
   KeySet = sets:from_list(maps:keys(Bodies)),
   Graph = build_internal_graph(Bodies, KeySet),
   RevGraph = tarjan:reverse_graph(Graph),
-  % tarjan widens Node to term(); we know inputs are type(), so re-tag.
-  {SCCsRaw, CondensedRaw} = tarjan:condense(Graph),
-  SCCs = ?assert_type(SCCsRaw, #{type() => type()}),
-  Condensed = ?assert_type(CondensedRaw, #{type() => [type()]}),
+  {SCCs, Condensed} = tarjan:condense(Graph),
   Components = group_components(SCCs),
-  Sort = ?assert_type(tarjan:dfs(Condensed), [type()]),
+  Sort = tarjan:dfs(Condensed),
   DefineOrder = [maps:get(R, Components) || R <- Sort],
   {DefineOrder, RevGraph}.
 
@@ -451,7 +473,7 @@ build_internal_graph(Bodies, KeySet) ->
 
 -spec group_components(#{type() => type()}) -> #{type() => [type()]}.
 group_components(SCCs) ->
-  Acc0 = ?assert_type(#{}, #{type() => [type()]}),
+  Acc0 = ?annotate_type(#{}, #{type() => [type()]}),
   lists:foldl(
     fun({N, Root}, Acc) ->
       maps:update_with(Root, fun(Ns) -> [N | Ns] end, [N], Acc)
@@ -461,14 +483,15 @@ group_components(SCCs) ->
 % globally consed (or appeared earlier in this run).
 -spec consing_pass([[type()]], #{type() => [type()]}, type(),
                    #{type() => type_descriptor()}) ->
-    {type(), #{type() => type_descriptor()}}.
+    {type(), #{type() => type_descriptor()}, #{type() => type()}}.
 consing_pass(DefineOrder, RevGraph, StartRef, Bodies) ->
-  LocalDefs0 = ?assert_type(#{}, #{type_descriptor() => type()}),
-  {S, B, _} = lists:foldl(
+  LocalDefs0 = ?annotate_type(#{}, #{type_descriptor() => type()}),
+  Remap0 = #{R => R || R <- maps:keys(Bodies)},
+  {S, B, _, Remap} = lists:foldl(
     fun(SCC, Acc) -> process_scc(SCC, RevGraph, Acc) end,
-    {StartRef, Bodies, LocalDefs0},
+    {StartRef, Bodies, LocalDefs0, Remap0},
     DefineOrder),
-  {S, B}.
+  {S, B, Remap}.
 
 -spec define_remaining(#{type() => type_descriptor()}) -> ok.
 define_remaining(Bodies) ->
@@ -482,27 +505,27 @@ define_remaining(Bodies) ->
 
 % Process one SCC: for each node, try to globally cons; if hit, redirect.
 -spec process_scc([type()], #{type() => [type()]},
-                  {type(), #{type() => type_descriptor()}, #{type_descriptor() => type()}}) ->
-    {type(), #{type() => type_descriptor()}, #{type_descriptor() => type()}}.
+                  {type(), #{type() => type_descriptor()}, #{type_descriptor() => type()}, #{type() => type()}}) ->
+    {type(), #{type() => type_descriptor()}, #{type_descriptor() => type()}, #{type() => type()}}.
 process_scc(SCC, RevGraph, Acc) ->
   lists:foldl(
-    fun(ToDefine, {StartRef, Bodies, LocalDefs}) ->
+    fun(ToDefine, {StartRef, Bodies, LocalDefs, Remap}) ->
       case is_defined(ToDefine) of
         true ->
           % Could happen if our pre-allocated ID collided with prior state;
           % shouldn't, but be defensive.
-          {StartRef, Bodies, LocalDefs};
+          {StartRef, Bodies, LocalDefs, Remap};
         false ->
           case maps:find(ToDefine, Bodies) of
             error ->
               % Already redirected in an earlier iteration of this SCC.
-              {StartRef, Bodies, LocalDefs};
+              {StartRef, Bodies, LocalDefs, Remap};
             {ok, Body} ->
               case is_consed_local_or_global(Body, LocalDefs) of
                 {true, ExistingNode} ->
-                  redirect_to_existing(ToDefine, ExistingNode, StartRef, Bodies, LocalDefs, RevGraph);
+                  redirect_to_existing(ToDefine, ExistingNode, StartRef, Bodies, LocalDefs, Remap, RevGraph);
                 false ->
-                  {StartRef, Bodies, LocalDefs#{Body => ToDefine}}
+                  {StartRef, Bodies, LocalDefs#{Body => ToDefine}, Remap}
               end
           end
       end
@@ -523,9 +546,10 @@ is_consed_local_or_global(Body, LocalDefs) ->
 -spec redirect_to_existing(type(), type(), type(),
                            #{type() => type_descriptor()},
                            #{type_descriptor() => type()},
+                           #{type() => type()},
                            #{type() => [type()]}) ->
-    {type(), #{type() => type_descriptor()}, #{type_descriptor() => type()}}.
-redirect_to_existing(ToDefine, ExistingNode, StartRef, Bodies, LocalDefs, RevGraph) ->
+    {type(), #{type() => type_descriptor()}, #{type_descriptor() => type()}, #{type() => type()}}.
+redirect_to_existing(ToDefine, ExistingNode, StartRef, Bodies, LocalDefs, Remap, RevGraph) ->
   Bodies1 = maps:remove(ToDefine, Bodies),
   % Rewrite bodies that contained ToDefine to reference ExistingNode instead.
   ContainedIn = maps:get(ToDefine, RevGraph, []),
@@ -534,12 +558,15 @@ redirect_to_existing(ToDefine, ExistingNode, StartRef, Bodies, LocalDefs, RevGra
       case maps:find(E, Acc) of
         error -> Acc;
         {ok, Val} ->
-          NewVal = utils:replace(Val, #{ToDefine => ExistingNode}),
+          % a node for a node: the descriptor stays one
+          NewVal = ?assert_type(utils:replace(Val, #{ToDefine => ExistingNode}), type_descriptor()),
           Acc#{E => dnf_ty_variable:reorder(NewVal)}
       end
     end, Bodies1, ContainedIn),
   NewStartRef = case StartRef of ToDefine -> ExistingNode; _ -> StartRef end,
-  {NewStartRef, Bodies2, LocalDefs}.
+  % Record where this reference went, so callers can update their own caches.
+  Remap1 = Remap#{ToDefine => ExistingNode},
+  {NewStartRef, Bodies2, LocalDefs, Remap1}.
 
 % Walk all reachable nodes; return a map keyed by ty_node of the ones whose
 % transitive variable set intersects Dom (i.e. those that need a substituted copy).
