@@ -4,9 +4,13 @@
 
 -include("etylizer.hrl").
 
-% TODO
-% the local first unification might bring in more complexity than efficiency
-% better to remove it, and only use global unification?
+% Parsing converts an ast:ty() into a hash-consed (possibly cyclic) ty_node
+% graph. Recursive types are handled breadth-first (see convert/3): each
+% position gets a pre-allocated ty_node, bodies are converted against those
+% placeholders, then the whole group is consed and defined in one shot by
+% ty_node:unify_and_define/2, which ty_node:substitute/2 uses too. That global
+% consing pass is the only deduplication step; an earlier local unification
+% pass is gone.
 
 % a mapping from to-parse terms to a shorter form of local temporary references
 -define(TERMREFS, ty_parser_term_references).
@@ -25,10 +29,6 @@
 % removal of its locations to find its node
 -define(PARSED, ty_parser_parsed).
 
-% a cache of discarded references which disappear after unification
-% used to re-map local references to the unified reference, if possible
--define(UNIFY, ty_parser_unify).
-
 % cache for unparsing nodes
 -define(UNPARSE_CACHE, ty_parser_unparse_cache).
 
@@ -41,7 +41,7 @@
 -define(UNPARSE_NAMED_QUEUE, ty_parser_unparse_queue).
 -define(UNPARSE_NAMED_FINISHED, ty_parser_unparse_finish).
 
--define(ALL_ETS, [?CACHE, ?PARSED, ?SYMTAB, ?TERMREFS, ?UNIFY, ?UNPARSE_CACHE, ?UNPARSE_NAMED_QUEUE, ?UNPARSE_NAMED_FINISHED, ?UNPARSE_NAMED_MAPPING]).
+-define(ALL_ETS, [?CACHE, ?PARSED, ?SYMTAB, ?TERMREFS, ?UNPARSE_CACHE, ?UNPARSE_NAMED_QUEUE, ?UNPARSE_NAMED_FINISHED, ?UNPARSE_NAMED_MAPPING]).
 
 -define(TY, dnf_ty_variable).
 -define(NODE, ty_node).
@@ -51,22 +51,18 @@
 % It is the actual node the parsed position will become.
 -type temporary_ref() :: type().
 -type type() :: ?NODE:type().
--type type_descriptor() :: dnf_ty_variable:type().
 -type ty_rec() :: ?TY:type().
 -type ast_ty() :: ast:ty(). 
 -type ety_ty_scheme() :: ast:ty_scheme().
 -type ety_ref() :: ast:ty_ref() | mu_var. % also used as mu_var key in local_cache
 -type ety_args() :: [ast:ty()].
--type database() :: {#{temporary_ref() => ty_rec()}, #{ty_rec() => [temporary_ref()]}}.
+% maps each pre-allocated temporary reference to its parsed (BDD) body
+-type database() :: #{temporary_ref() => ty_rec()}.
 % the local cache should only consist of temporary references
 % it is used both for recursive variable recursion
 % and named type recursion at the same time
 -type local_cache() :: #{ast:ty_mu_var() | {Ref :: ety_ref(), Args :: ety_args()} => temporary_ref()}.
 -type queue() :: queue:queue({temporary_ref(), ast_ty()}).
-% the state while the references of a parsed type are defined (see define_or_replace/3):
-% the reference of the parsed type, the node every reference ends up as,
-% the types of the references not replaced yet, and the reference of every type defined locally
--type define_state() :: {temporary_ref(), #{temporary_ref() => type()}, #{temporary_ref() => ty_rec()}, #{ty_rec() => temporary_ref()}}.
 
 % global state
 -spec init() -> _.
@@ -136,151 +132,33 @@ parse_new(RawTy) ->
 
 -spec parse_convert(temporary_ref(), ast_ty()) -> type().
 parse_convert(LocalRef, Ty) ->
-  % 1. Convert to temporary local representation
-  %    Create a temporary type equation with a first entrypoint LocalRef = ...
-  %    and parse the type layer by layer
-  %    use local type references stored in a local map
-  ({{NewR, NewTUnsorted}, _NewCache}) = convert(queue:from_list([{LocalRef, Ty}]), {_RefToTy = #{}, _TyToRef = #{}}, #{}),
-  % can have duplicates, e.g. TODO explain
-  NewT = #{K => lists:usort(V) || K := V <- NewTUnsorted},
-  % io:format(user,"Result of Converting:~n~p~n~p~n", [NewR, NewT]),
+  % 1. Convert to a temporary local representation: a map from pre-allocated
+  %    ty_node references to their parsed (BDD) bodies, parsed breadth-first
+  %    (see convert/3) so that recursive references are defined in time.
+  {RefToTy, _NewCache} = convert(queue:from_list([{LocalRef, Ty}]), #{}, #{}),
 
-  % 2. (Locally) unify the results
-  %    There can be many duplicate type references;
-  %    these will be substituted with their representative
-  %    e.g. any U any    any          type to parse
-  %         ref1         ref2         local temporary references
-  %         internal1    internal1    internal type representations
-  %    replace all ref2 by ref1, so that no unecessary nodes are created
-  {UnifiedRef, UnifiedResult} = unify(LocalRef, {NewR, NewT}),
-  % io:format(user,"Unified:~n~p~n", [{UnifiedRef, UnifiedResult}]),
+  % 2. Bring every body into BDD order. The references were allocated in no
+  %    particular id order, so a freshly converted body need not be sorted;
+  %    consing and define need the canonical order.
+  Bodies = #{Ref => dnf_ty_variable:reorder(Body) || Ref := Body <- RefToTy},
 
-  % 3. references are (pre-allocated) ty_nodes.
-  %    We keep an identity ref-mapping only so the DefineAndReplace
-  %    fold below can record which pre-allocated node ends up as which canonical
-  %    node (hash-consing may remap some), which is needed to update the cache.
-  ReplaceRefs = #{Ref => Ref || Ref := _ <- UnifiedResult},
-  ReplacedRef = UnifiedRef,
-  % trigger a reorder
-  % unification can merge references, leaving duplicate atoms or atoms no longer
-  % in BDD order (e.g. a {node, N2} folded into {node, N1} pointing at the same
-  % type); renormalise every result
-  ReplacedResults = maps:map(fun(_, V) -> dnf_ty_variable:reorder(V) end, UnifiedResult),
-  % io:format(user,"Replaced:~n~p~n", [ReplacedResults]),
+  % 3. Hash-cons and define the whole (possibly cyclic) group of references in
+  %    one shot. A body equal to an already consed node, or to another body of
+  %    this group, collapses onto that node instead of allocating a duplicate.
+  %    Remap gives, for every reference converted here, the node it became.
+  {FinalRef, Remap} = ?NODE:unify_and_define(LocalRef, Bodies),
 
-  % 4. define types
-  % 4.1 create a graph, a reverse graph, a condensed graph, then topological sort, then define and replace if already consed
-  Graph = #{K => lists:usort(V) || K := V <- #{Ref => collect_refs(Ref, ReplacedResults) || Ref := _ <- ReplacedResults}},
-  RevGraph = tarjan:reverse_graph(Graph),
+  % 4. Update the global term cache for every reference resolved here, so that
+  %    a later parse of the same (sub)term finds its node directly. A
+  %    reference is never cached to a different node (sanity check).
+  maps:foreach(fun(Ref, Node) ->
+    case ets:insert_new(?CACHE, {Ref, Node}) of
+      true -> ok;
+      false -> ?assert_pattern([{Ref, Node}], ets:lookup(?CACHE, Ref)), ok
+    end
+  end, Remap),
 
-  {Scc, Condensed} = tarjan:condense(Graph),
-
-  Components = lists:foldl(fun({Node, Root}, Acc) ->
-    maps:update_with(Root, fun(Nodes) -> [Node | Nodes] end, [Node], Acc)
-  end, #{}, lists:sort(maps:to_list(Scc))),
-
-  Sort = tarjan:dfs(Condensed),
-  Define = [maps:get(T, Components) || T <- Sort],
-
-
-  % 4.2 define the references of every component, or replace them if already consed
-  DefineAndReplace = fun({State, Def, Rest}) ->
-    {lists:foldl(fun(DefineOrReplace, Acc) -> define_or_replace(DefineOrReplace, RevGraph, Acc) end, State, Def), Rest}
-  end,
-
-  % Modifying the context is not needed
-  % TODO refactor
-  {FinalReplacedRef, FinalReplaceRefs, FinalReplacedResults, _FinalLocalDefinitions} = utils:fold_with_context(DefineAndReplace, {ReplacedRef, ReplaceRefs, ReplacedResults, _LocalDefinitions = #{}}, Define),
-  % io:format(user,"Final: ~p~n", [FinalReplacedResults]),
-
-  % define the final results globally
-  % elp:ignore W0034
-  [?NODE:define(NodeRef, Record) || NodeRef := Record <- FinalReplacedResults, is_not_defined(NodeRef, Record)],
-
-  % 5. update global cache, there are now old entries to overwrite
-  %    this invariant has to be kept up inside do_convert
-  %    whenever a new reference is created with new_local_ref(...),
-  %    we need to check the global cache if that reference does not already point
-  %    to a real node inside the global system
-  %    the true = ... check is a sanity check
-  %    if somethings has been inserted before, it had to be Node already
-  % elp:ignore W0034
-  [case ets:insert_new(?CACHE, {LLocalRef, Node}) of
-     true -> ok;
-     false -> ?assert_pattern([{LLocalRef, Node}], ets:lookup(?CACHE, LLocalRef)), ok
-   end
-   || LLocalRef := Node <- FinalReplaceRefs],
-
-  % sanity check: all references should be defined
-  % [ty_node:dump(Node) || _LLocalRef := Node <- FinalReplaceRefs],
-
-  FinalReplacedRef.
-
-% Defines a reference of the parsed type, or replaces it if its type is consed already.
-% RevGraph gives the references whose types contain a reference.
--spec define_or_replace(temporary_ref(), #{temporary_ref() => [temporary_ref()]}, define_state()) -> define_state().
-define_or_replace(DefineOrReplace, RevGraph, Acc = {ReplacedRef0, Refmapping, ResultMapping0, LocalDefinitions0}) ->
-  case ?NODE:is_defined(DefineOrReplace) of
-    true -> % from previous parsing runs
-      Acc;
-    false ->
-      ToDefineTy = maps:get(DefineOrReplace, ResultMapping0),
-      case is_consed(ToDefineTy, LocalDefinitions0) of
-        {true, N} ->
-          ToDefine = DefineOrReplace,
-
-          NodeContainedIn = maps:get(ToDefine, RevGraph, []),
-
-          NewRefmapping = #{K => case V of ToDefine -> N; _ -> V end || K := V <- Refmapping},
-
-          % remove ToDefine from result mapping, its already consed
-          SmallerResultMapping = maps:remove(ToDefine, ResultMapping0),
-
-          FinalResultMapping = lists:foldl(fun(E, Acc0) ->
-            case maps:find(E, Acc0) of
-              error ->
-                % E was already consed/removed in a prior step within this SCC
-                Acc0;
-              {ok, Val} ->
-                dnf_ty_variable:assert_valid(Val),
-
-                % just a syntactical replacement is not valid here
-                % e.g. replacing {node, 80} by {node, 1}
-                % might need to trigger a reorder of the BDD
-                % also, remove duplicate nodes after local unification
-                Fin = ?assert_type(utils:replace(Val, #{ToDefine => N}), ty_rec()), % a node for a node
-                FinalReordered = dnf_ty_variable:reorder(Fin),
-                dnf_ty_variable:assert_valid(FinalReordered),
-                Acc0#{E => FinalReordered}
-            end
-          end, SmallerResultMapping, NodeContainedIn),
-
-          NewReplacedRef = case ReplacedRef0 of ToDefine -> N; _ -> ReplacedRef0 end,
-
-          {NewReplacedRef, NewRefmapping, FinalResultMapping, LocalDefinitions0};
-        false ->
-          % so this can happen with recursive types:
-          % the ty_rec is already consed,
-          % but the reference has been used already in a previous definition.
-          % Ideally, we don't want to define this reference.
-          % But we need to, since this reference is used in another definition already (in this local parse)
-          % We don't want to touch anything that has been defined already (globally),
-          % so we need to prevent this case from happening in the first place.
-          % The problem is that local unification is not smart enough to merge these two type references in one pass:
-          %
-          % {node,167} => ... {ty_function, [{node,71}], {node,231}} ...
-          % {node,135} => ... {ty_function, [{node,71}], {node,231}} ...
-          %
-          % i.e. two distinct nodes pointing at the same record
-          %
-          % {node,3} => ... {ty_function,[{node,6}],{node,1}} ...
-          % {node,4} => ... {ty_function,[{node,6}],{node,1}} ...
-          %
-          % Therefore, we don't define the types globally, but locally first
-          % and remove the duplicates once a consed match is detected
-          {ReplacedRef0, Refmapping, ResultMapping0, LocalDefinitions0#{ToDefineTy => DefineOrReplace}}
-      end
-  end.
+  FinalRef.
 
 -spec parse_named_mapping() -> ok.
 parse_named_mapping() ->
@@ -307,39 +185,12 @@ parse_named_mapping_entry(N) ->
     _ -> ok
   end.
 
--spec is_not_defined(type(), ty_rec()) -> boolean().
-is_not_defined(Node, Rec) ->
-  case ets:lookup(ty_node_system, Node) of
-    [] -> true;
-    [{Node, Rec}] -> false; % filter this FIXME how can a node be defined before with the same record???
-    _ -> error(sanity) % this should not happen
-  end.
-
 -spec unparse_mapping(type()) -> {hit, ast_ty()} | no_hit.
 unparse_mapping(Node) ->
   case ets:lookup(?UNPARSE_NAMED_MAPPING, Node) of
     [{Node, Res}] -> {hit, ?assert_type(Res, ast_ty())};
     _ -> no_hit
   end.
-
--spec is_consed(type_descriptor(), #{type_descriptor() => type()}) -> {true, type()} | false.
-is_consed(ToDefineTy, LocalDefs) ->
-  case ty_node:is_consed(ToDefineTy) of
-    {true, Node} -> 
-      {true, Node};
-    _ ->
-      case LocalDefs of
-        #{ToDefineTy := Node} -> {true, Node};
-        _ -> false
-      end
-  end.
-
--spec collect_refs(type(), #{type() => type_descriptor()}) -> [type()].
-collect_refs(Ref, Results) ->
-  utils:everything(fun
-    ({node, Id}) when is_integer(Id) -> {ok, {node, Id}};
-    (_) -> error
-  end, maps:get(Ref, Results)).
 
 % breadth-first traversal using a queue
 % 
@@ -359,8 +210,8 @@ convert(Queue, Res, LocalCache) ->
       {{value, {LocalRef, Ty}}, Q} = ?assert_pattern({{value, {_, _}}, _}, queue:out(Queue)),
       % sanity: don't convert something that is already in the global system
       [] = ?assert_pattern([], ets:lookup(?CACHE, LocalRef)),
-      {ErlangRecOrLocalRef, NewQ, {R1, R2}, NewCache} = do_convert({Ty, Res}, Q, LocalCache),
-      convert(NewQ, {R1#{LocalRef => ErlangRecOrLocalRef}, group(R2, ErlangRecOrLocalRef, LocalRef)}, NewCache)
+      {ErlangRecOrLocalRef, NewQ, R1, NewCache} = do_convert({Ty, Res}, Q, LocalCache),
+      convert(NewQ, R1#{LocalRef => ErlangRecOrLocalRef}, NewCache)
   end.
 
 % pre-allocate (or look up) the real ty_node that stands in for a term while parsing
@@ -383,20 +234,15 @@ new_local_ref(RawTerm) ->
   % {local_ref, erlang:phash2(Term)}.
   % therefore, pre-allocate a (not yet defined) ty_node and memoize
   % term -> node, so the same term always maps to the same node reference.
-  Reff = case ets:lookup(?TERMREFS, Term) of
+  % a reference that consing redirected needs no cache of its own: every
+  % converted reference is recorded in ?CACHE by parse_convert/2
+  case ets:lookup(?TERMREFS, Term) of
     [{Term, Ref}] ->
       ?assert_type(Ref, temporary_ref());
     _ ->
       UniqueRef = ty_node:new_ty_node(),
       ets:insert(?TERMREFS, {Term, UniqueRef}),
       UniqueRef
-  end,
-  % additionally, if that node was unified away (discarded) in a previous parse,
-  % use its representative instead, to be able to hit the global cache
-  % (no unified discarded reference appears in the global cache)
-  case ets:lookup(?UNIFY, Reff) of
-    [{Reff, UnifiedRef}] -> ?assert_type(UnifiedRef, temporary_ref());
-    _ -> Reff
   end.
 
 % the symtab is keyed by {Module, Name, Arity}; the tag of the reference or of the
@@ -420,13 +266,9 @@ lookup_ty({ty_ref, A, B, C}) ->
   [{_, Scheme}] = ?assert_pattern([{_, _}], ets:lookup(?SYMTAB, Ref)),
   ?assert_type(Scheme, ety_ty_scheme()).
 
--spec group(#{A => list(X)}, A, X) -> #{A => list(X)}.
-group(M, Key, Value) ->
-  maps:update_with(Key, fun(Group) -> [Value | Group] end, [Value], M).
-
 % entrypoint for recursion: named type
 -spec do_convert({ast_ty(), database()}, queue(), local_cache()) -> {ty_rec(), queue(), database(), local_cache()}.
-do_convert({X = {named, _, Ref, Args}, R = {IdTy, _}}, Q, Cache) ->
+do_convert({X = {named, _, Ref, Args}, R}, Q, Cache) ->
   % add to create a reverse mapping between the internal result node and the named type
   case ets:lookup(?UNPARSE_NAMED_FINISHED, X) of
     [] -> ets:insert(?UNPARSE_NAMED_QUEUE, {X, []});
@@ -435,7 +277,7 @@ do_convert({X = {named, _, Ref, Args}, R = {IdTy, _}}, Q, Cache) ->
 
   case Cache of
     #{{Ref, Args} := NewRef} ->
-      Ty = maps:get(NewRef, IdTy),
+      Ty = maps:get(NewRef, R),
       {Ty, Q, R, Cache};
     _ ->
       % find ty in global table
@@ -452,8 +294,8 @@ do_convert({X = {named, _, Ref, Args}, R = {IdTy, _}}, Q, Cache) ->
       case ets:lookup(?CACHE, NewRef) of
         [] ->
           % create a new reference (ref args pair), memoize, and add continue converting
-          {InternalTy, NewQ, {R0, R1}, C0} = do_convert({NewTy, R}, Q, Cache#{{Ref, Args} => NewRef}),
-          {InternalTy, NewQ, {R0#{NewRef => InternalTy}, group(R1, InternalTy, NewRef)}, C0};
+          {InternalTy, NewQ, R0, C0} = do_convert({NewTy, R}, Q, Cache#{{Ref, Args} => NewRef}),
+          {InternalTy, NewQ, R0#{NewRef => InternalTy}, C0};
         Cached ->
           % reuse type representation of the global cache
           [{_, CachedNode}] = ?assert_pattern([{_, _}], Cached),
@@ -477,9 +319,9 @@ do_convert({AstTy = {mu, RecVar = {mu_var, Name}, Ty}, R}, Q, Cache) ->
   case ets:lookup(?CACHE, NewRef) of
     [] ->
       NewCache = Cache#{RecVar => NewRef},
-      {InternalTy, NewQ, {R0, R1}, C0} = do_convert({Ty, R}, Q, NewCache),
+      {InternalTy, NewQ, R0, C0} = do_convert({Ty, R}, Q, NewCache),
       % return record
-      {InternalTy, NewQ, {R0#{NewRef => InternalTy}, group(R1, InternalTy, NewRef)}, C0};
+      {InternalTy, NewQ, R0#{NewRef => InternalTy}, C0};
     Cached ->
       % defined by an earlier parse: converting the body again could give another record
       [{_, CachedNode}] = ?assert_pattern([{_, _}], Cached),
@@ -488,7 +330,7 @@ do_convert({AstTy = {mu, RecVar = {mu_var, Name}, Ty}, R}, Q, Cache) ->
   end;
 
 % exit for recursion: local equation variable
-do_convert({AstTy = {mu_var, Name}, R = {IdTy, _}}, Q, Cache) ->
+do_convert({AstTy = {mu_var, Name}, R}, Q, Cache) ->
   ?assert_pattern(true, is_atom(Name)),
 
   Ref = maps:get(AstTy, Cache),
@@ -496,7 +338,7 @@ do_convert({AstTy = {mu_var, Name}, R = {IdTy, _}}, Q, Cache) ->
   % because the second occurrence of the mu variable
   % is below a type constructor,
   % i.e. the memoized reference is fully defined
-  Ty = maps:get(Ref, IdTy),
+  Ty = maps:get(Ref, R),
   {Ty, Q, R, Cache};
 
 % boolean operators
@@ -680,30 +522,6 @@ queue_if_new(Element, Queue) ->
     _ -> 
       error(invariant)
   end.
-
--spec unify(temporary_ref(), database()) -> {temporary_ref(), #{temporary_ref() => ty_rec()}}.
-unify(Ref, {IdToTy, TyToIds}) ->
-  % map with references to unify, pick representatives
-  % in previous versions, named_ref existed, which was picked preferrably as the representative
-  % now, we pick the first element
-  ToUnify = maps:to_list(#{
-    K => 
-      begin 
-        % we can't forget the references which are unified to another reference
-        % when we create a new_local_reference, 
-        % if that is mapped to a reference which was unified before 
-        % that missed reference will not be cached, even though the converting work has been done before already
-        % therefore, add all unified reference to a separate cache
-        % and check whenever we create a local reference that unify cache
-        lists:foreach(fun(E) -> ?assert_pattern(true, ets:insert_new(?UNIFY, {E, H})) end, T),
-        {H, T} 
-      end
-    || K := (V = [H | T]) <- TyToIds, length(V) > 1}), 
-
-  % replace equivalent refs with representative
-  ToReplace = maps:from_list(lists:flatten([[{Single, Represent} || Single <- Dupl ] || {_, {Represent, Dupl}}<- ToUnify])),
-  % a reference for a reference: the term keeps its type
-  ?assert_type(utils:replace({Ref, IdToTy}, ToReplace), {temporary_ref(), #{temporary_ref() => ty_rec()}}).
 
 -spec unparse(type()) -> ast_ty().
 unparse(Node) ->
