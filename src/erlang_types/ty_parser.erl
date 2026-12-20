@@ -769,7 +769,7 @@ convert_back(Type) ->
 
 -spec convert_back(ast_ty(), var_env(), non_neg_integer()) -> {ast_ty(), non_neg_integer()}.
 convert_back({mu, _, Body} = MuTy, Env, Counter) ->
-  Name = make_fresh_name(Counter, MuTy),
+  Name = make_fresh_name(Counter, MuTy, outer_names(MuTy, Env)),
   NewEnv = [Name | Env],
   {ConvertedBody, NewCounter} = convert_back(Body, NewEnv, Counter + 1),
   {{mu, {mu_var, Name}, ConvertedBody}, NewCounter};
@@ -843,9 +843,40 @@ convert_back_assocs([{Kind, K, V}|Rest], Env, Counter) ->
   {[{Kind, ConvertedK, ConvertedV}|ConvertedRest], NewCounter}.
 
 % we need to hash the body of the mu type otherwise the caching thinks two mu vars are the same just by looking at their counter
--spec make_fresh_name(non_neg_integer(), ast_ty()) -> ast:ty_varname().
-make_fresh_name(Counter, MuTy) ->
-  list_to_atom("$var_" ++ integer_to_list(Counter) ++ "_" ++ integer_to_list(erlang:phash2(MuTy))).
+% The nameless mu refers to the enclosing binders by index only. Their names go
+% into the hash too, otherwise a mu below two different binders gets the same
+% name, and the terms that mention it share a node across the two.
+-spec make_fresh_name(non_neg_integer(), ast_ty(), var_env()) -> ast:ty_varname().
+make_fresh_name(Counter, MuTy, OuterNames) ->
+  list_to_atom("$var_" ++ integer_to_list(Counter) ++ "_" ++ integer_to_list(erlang:phash2({MuTy, OuterNames}))).
+
+% the names of the enclosing binders a nameless type refers to
+-spec outer_names(ast_ty(), var_env()) -> var_env().
+outer_names(Ty, Env) ->
+  Indexes = outer_indexes(Ty, 0),
+  {Names, _} = lists:foldl(fun(Name, {Acc, I}) ->
+    case lists:member(I, Indexes) of
+      true -> {[Name | Acc], I + 1};
+      false -> {Acc, I + 1}
+    end
+  end, {[], 0}, Env),
+  lists:reverse(Names).
+
+% the indexes that point beyond the Depth binders passed so far
+-spec outer_indexes(term(), non_neg_integer()) -> [integer()].
+outer_indexes({mu, _, Body}, Depth) ->
+  outer_indexes(Body, Depth + 1);
+outer_indexes({mu_var, Index}, Depth) when is_atom(Index) ->
+  case list_to_integer(atom_to_list(Index)) of
+    I when I >= Depth -> [I - Depth];
+    _ -> []
+  end;
+outer_indexes(T, Depth) when is_tuple(T) ->
+  outer_indexes(tuple_to_list(T), Depth);
+outer_indexes([H | T], Depth) ->
+  outer_indexes(H, Depth) ++ outer_indexes(T, Depth);
+outer_indexes(_, _) ->
+  [].
 
 -spec replace_locs
   (ety_ty_scheme()) -> ety_ty_scheme();
