@@ -42,6 +42,10 @@
 %%   learning                a goal that failed on its own, under the pieces
 %%                           it read, fails at once wherever those pieces
 %%                           are present
+%%   unit propagation        an OR whose alternatives are refuted but one
+%%                           runs that one without a decision (unit/3)
+%%   forward checking        a pending input constraint refuted under C
+%%                           fails the path before the next decision
 %%   model                   Pending exhausted
 %%
 %% The engine. Goals are data, and the search is three mutually
@@ -224,6 +228,10 @@
   reads :: reads(),
   % the activation the search is in
   tok :: integer(),
+  % the node A \ B of every input constraint A <= B, by index, for forward
+  % checking on Pending (empty for is_satisfiable_elim/2, whose inputs are
+  % rewritten as the search goes)
+  inputs :: #{pos_integer() => ty:type()},
   % what the search has learned, kept when backtracking
   learned :: learned(),
   % worklist for goals to be done
@@ -239,7 +247,8 @@ is_satisfiable(Constraints, Fixed) ->
   %% each input constraint runs under its own tag, so a refutation's reason
   %% names the constraints it used: an unsatisfiable core
   Goals = [{input, I, A, B} || {I, {A, B}} <- lists:enumerate(Constraints)],
-  St = #state{fixed = Fixed, bounds = #{}, cache = #{}, epoch = 0, reads = #{}, tok = 0,
+  Nodes = maps:from_list([{I, ty_node:difference(A, B)} || {input, I, A, B} <- Goals]),
+  St = #state{fixed = Fixed, bounds = #{}, cache = #{}, epoch = 0, reads = #{}, tok = 0, inputs = Nodes,
               learned = #learned{conts = #{}}, pending = [{{all, inputs, Goals}, #{}}], choices = []},
   continue(St).
 
@@ -249,7 +258,7 @@ is_satisfiable(Constraints, Fixed) ->
 -spec is_satisfiable_elim(input_constraints(), monomorphic_variables()) -> boolean().
 is_satisfiable_elim(Constraints, Fixed) ->
   Inputs = [{I, A, B} || {I, {A, B}} <- lists:enumerate(Constraints)],
-  St = #state{fixed = Fixed, bounds = #{}, cache = #{}, epoch = 0, reads = #{}, tok = 0,
+  St = #state{fixed = Fixed, bounds = #{}, cache = #{}, epoch = 0, reads = #{}, tok = 0, inputs = #{},
               learned = #learned{conts = #{}}, pending = [{{inputs, Inputs}, #{}}], choices = []},
   continue(St).
 
@@ -442,9 +451,172 @@ all_from(Pos = {Id, I}, [G | Gs], Path, St = #state{bounds = C, epoch = E, reads
 % decision fails
 -spec any_of(untried_alternatives(), reason(), state()) -> boolean().
 any_of([], Path, St) -> backtrack(Path, St);
-any_of(Goals, Path, St = #state{reads = Reads}) ->
-  D = erlang:unique_integer([positive]),
-  decide(Goals, Path, D, #{}, Reads, St).
+any_of(Goals, Path, St) -> unit(Goals, Path, St).
+
+%% The unit rule at decision time. A SAT solver never decides a clause whose
+%% literals are all false but one: the last literal is implied, with the
+%% clause as its reason. Every alternative is looked at under the current
+%% state before any is tried (look/2):
+%%   dominant  it holds without touching C (the empty node, a node achieved or
+%%             assumed on the path, a ground empty node, a conjunction of
+%%             such): the disjunction holds as it is, nothing is decided
+%%   refuted   it fails under C by a test that does not search (the any
+%%             node, a ground non-empty node, a nogood whose pieces are all
+%%             present, a conjunction with such a conjunct, a continuation
+%%             nogood of the alternative's first position), with the reason
+%%             and the reads trying it would have failed with, minus the
+%%             decision
+%%   unknown   otherwise
+%% No alternative left: the disjunction fails with the refutations' reasons.
+%% One left: it is implied, and runs without a decision under the path plus
+%% the refutations' reasons, having read what the refutations read. Several
+%% left: a decision over them whose accumulators start with the refutations.
+%% The engine did this lazily before: a refuted alternative fails at the
+%% first step of trying it, and an exhausted decision fails with the others'
+%% failures as its reason. So the search tree is the same up to the refuted
+%% alternatives' own steps and the dominant alternatives.
+-spec unit(untried_alternatives(), reason(), state()) -> boolean().
+unit(Goals, Path, St = #state{reads = Reads}) ->
+  Looks = [{G, look_alternative(G, St)} || G <- Goals],
+  case lists:any(fun({_, L}) -> L =:= dominant end, Looks) of
+    true ->
+      continue(St);
+    false ->
+      Refuted = [{R, Rd} || {_, {refuted, R, Rd}} <- Looks],
+      Rest = [G || {G, unknown} <- Looks],
+      {Acc, ReadsAcc} =
+        case Refuted of
+          [] -> {#{}, Reads};
+          _ -> lists:foldl(fun({R, Rd}, {A, RA}) -> {maps:merge(A, R), maps:merge(RA, Rd)} end, {Path, Reads}, Refuted)
+        end,
+      case Rest of
+        [] -> backtrack(Acc, St#state{reads = ReadsAcc});
+        [G] -> goal(G, maps:merge(Path, Acc), St#state{reads = ReadsAcc});
+        _ -> decide_real(Rest, Path, Acc, ReadsAcc, St)
+      end
+  end.
+
+%% A decision over at least two alternatives. Before it is made, Pending is
+%% scanned for an input constraint that is refuted under the current state:
+%% such a constraint dooms the path, and deciding under it only makes work
+%% the failure will backjump over.
+-spec decide_real(untried_alternatives(), reason(), reason(), reads(), state()) -> boolean().
+decide_real(Goals, Path, Acc, ReadsAcc, St = #state{reads = Reads}) ->
+  case scan_pending(St#state.pending, #{}, #{}, St) of
+    {R, Rd} ->
+      backtrack(R, St#state{reads = maps:merge(Reads, Rd)});
+    false ->
+      D = erlang:unique_integer([positive]),
+      decide(Goals, Path, D, Acc, ReadsAcc, St)
+  end.
+
+%% Forward checking: the first pending input constraint refuted under the
+%% current state (a cheap test, no search). It fails with its path, its
+%% refutation, and the tokens of the activations whose exit comes before it
+%% on Pending: those activations did not fail, their continuation did. The
+%% failure has to look as if it had happened where the goal would have run:
+%% every exit passed hands its enclosing activation's reads on, as
+%% {exit, ...} does, and puts its token in the reason, as the {tag, ...} it
+%% would have pushed does. (Without the reads an enclosing activation's
+%% handler, which does not merge its saved reads for a failure of its
+%% continuation, loses them, and the enclosing nogoods are learned too
+%% general: a first version refuted two satisfiable problems.)
+-spec scan_pending(pending(), reason(), reads(), state()) -> false | {reason(), reads()}.
+scan_pending([], _Toks, _ExitReads, _St) -> false;
+scan_pending([{{exit, Reads0, _, Tok}, _} | Rest], Toks, ExitReads, St) ->
+  scan_pending(Rest, Toks#{Tok => []}, maps:merge(Reads0, ExitReads), St);
+scan_pending([{{all_from, _, Gs}, P} | Rest], Toks, ExitReads, St) ->
+  case scan_inputs(Gs, St) of
+    {refuted, R, Rd} -> {maps:merge(maps:merge(Toks, P), R), maps:merge(ExitReads, Rd)};
+    false -> scan_pending(Rest, Toks, ExitReads, St)
+  end;
+scan_pending([_ | Rest], Toks, ExitReads, St) -> scan_pending(Rest, Toks, ExitReads, St).
+
+-spec scan_inputs([goal()], state()) -> {refuted, reason(), reads()} | false.
+scan_inputs([], _St) -> false;
+scan_inputs([{input, I, _, _} | Gs], St = #state{inputs = Nodes}) ->
+  case Nodes of
+    #{I := T} ->
+      case look_empty(T, St) of
+        {refuted, R, Rd} -> {refuted, R#{{input, I} => []}, Rd};
+        _ -> scan_inputs(Gs, St)
+      end;
+    _ -> scan_inputs(Gs, St)
+  end;
+scan_inputs([_ | Gs], St) -> scan_inputs(Gs, St).
+
+-type look() :: dominant | {refuted, reason(), reads()} | unknown.
+
+%% An alternative of the decision at hand: its continuation is the current
+%% Pending, so the continuation nogood all_from/4 would check when the
+%% conjunction starts applies too (only here: a conjunction met deeper, or
+%% on Pending, continues differently or in another activation).
+-spec look_alternative(goal(), state()) -> look().
+look_alternative(G = {all, Id, _}, St = #state{bounds = C, tok = Tok, learned = Learned}) ->
+  case known_cont(Tok, {Id, 1}, C, Learned) of
+    {true, Reads, Reason} -> {refuted, Reason, Reads};
+    false -> look(G, St)
+  end;
+look_alternative(G, St) -> look(G, St).
+
+%% What an alternative does under the current state, without searching it.
+%% A nested disjunction is not looked into.
+-spec look(goal(), state()) -> look().
+look({empty, S}, St) -> look_empty(S, St);
+look({consequence, T, PairPath, Read, Epoch}, St) ->
+  case look_empty(T, St) of
+    {refuted, R, Rd} -> {refuted, maps:merge(PairPath, R), Rd#{Read => Epoch}};
+    Other -> Other
+  end;
+look({all, _Id, Gs}, St) -> look_all(Gs, St, true);
+look({phi_tuple, BigS, Neg}, #state{cache = Cache}) ->
+  case maps:is_key({phi_tuple, BigS, Neg}, Cache) orelse lists:any(fun(Si) -> achieved(Si, Cache) end, BigS) of
+    true -> dominant;
+    false -> unknown
+  end;
+look({fun_explore, T1, T2, P}, #state{cache = Cache}) ->
+  case maps:is_key({fun_explore, T1, T2, P}, Cache) orelse achieved(T1, Cache) orelse achieved(T2, Cache) of
+    true -> dominant;
+    false -> unknown
+  end;
+look(_, _St) -> unknown.
+
+%% The checks empty/3 and empty_node/3 make before they search.
+-spec look_empty(ty:type(), state()) -> look().
+look_empty(S, #state{fixed = Fixed, bounds = C, cache = Cache}) ->
+  case {ty_node:empty(), ty_node:any()} of
+    {S, _} -> dominant;
+    {_, S} -> {refuted, #{}, #{}};
+    _ ->
+      case is_map_key({node, S}, Cache) of
+        true -> dominant;
+        false ->
+          case is_ground(S, Fixed) of
+            true ->
+              case ty_node:is_empty(S) of
+                true -> dominant;
+                false -> {refuted, #{}, #{}}
+              end;
+            false ->
+              case known_failure(S, Fixed, C) of
+                {true, Reads, Reason} -> {refuted, Reason, Reads};
+                false -> unknown
+              end
+          end
+      end
+  end.
+
+%% A conjunction is refuted by any refuted conjunct: the conjuncts before it
+%% only add pieces and achieved goals, under which the refutation still holds.
+-spec look_all([goal()], state(), boolean()) -> look().
+look_all([], _St, true) -> dominant;
+look_all([], _St, false) -> unknown;
+look_all([G | Gs], St, AllDom) ->
+  case look(G, St) of
+    {refuted, R, Rd} -> {refuted, R, Rd};
+    dominant -> look_all(Gs, St, AllDom);
+    unknown -> look_all(Gs, St, false)
+  end.
 
 % a decision keeps the state it was made under, whose choices are the ones
 % below it
@@ -724,16 +896,24 @@ phi(BigS, Neg0, Path, St = #state{cache = Cache, pending = Pending}) ->
   case Cache of
     #{Key := _} -> continue(St);
     _ ->
-      case lists:any(fun(Si) -> maps:is_key({node, Si}, Cache) end, BigS) of
+      case lists:any(fun(Si) -> achieved(Si, Cache) end, BigS) of
         true -> continue(St#state{cache = Cache#{Key => []}});
-        false ->
-          Components = [{empty, Si} || Si <- BigS],
-          Alternatives = case Neg of
-            [] -> Components;
-            [Ty | N] -> Components ++ [{all, {Key, phi_tuple_without}, without([], BigS, ty_tuple:components(Ty), N)}]
-          end,
-          any_of(Alternatives, Path, St#state{pending = [{{achieve, Key}, Path} | Pending]})
+        false -> any_of(phi_alternatives(BigS, Neg), Path, St#state{pending = [{{achieve, Key}, Path} | Pending]})
       end
+  end.
+
+%% A component goal that holds without touching C: a node achieved or
+%% assumed on the path, or the empty node itself.
+-spec achieved(ty:type(), cache()) -> boolean().
+achieved(T, Cache) ->
+  is_map_key({node, T}, Cache) orelse T =:= ty_node:empty().
+
+-spec phi_alternatives([ty:type()], [ty_tuple:type()]) -> [goal()].
+phi_alternatives(BigS, Neg) ->
+  Components = [{empty, Si} || Si <- BigS],
+  case Neg of
+    [] -> Components;
+    [Ty | N] -> Components ++ [{all, {{phi_tuple, BigS, Neg}, phi_tuple_without}, without([], BigS, ty_tuple:components(Ty), N)}]
   end.
 
 %% A negated tuple with a component disjoint from the one of BigS takes
@@ -775,21 +955,24 @@ explore(T1, T2, P0, Path, St = #state{cache = Cache, pending = Pending}) ->
   case Cache of
     #{Key := _} -> continue(St);
     _ ->
-      case maps:is_key({node, T1}, Cache) orelse maps:is_key({node, T2}, Cache) of
+      case achieved(T1, Cache) orelse achieved(T2, Cache) of
         true -> continue(St#state{cache = Cache#{Key => []}});
-        false ->
-          Split = case P of
-            [] -> [];
-            [F | Ps] ->
-              S1 = ty_function:domain(F),
-              S2 = ty_function:codomain(F),
-              [{all, {Key, fun_phi},
-                [{fun_explore, T1, ty_node:intersect(T2, S2), Ps},
-                 {fun_explore, ty_node:difference(T1, S1), T2, Ps}]}]
-          end,
-          any_of([{empty, T1}, {empty, T2} | Split], Path, St#state{pending = [{{achieve, Key}, Path} | Pending]})
+        false -> any_of(explore_alternatives(T1, T2, P), Path, St#state{pending = [{{achieve, Key}, Path} | Pending]})
       end
   end.
+
+-spec explore_alternatives(ty:type(), ty:type(), [ty_function:type()]) -> [goal()].
+explore_alternatives(T1, T2, P) ->
+  Split = case P of
+    [] -> [];
+    [F | Ps] ->
+      S1 = ty_function:domain(F),
+      S2 = ty_function:codomain(F),
+      [{all, {{fun_explore, T1, T2, P}, fun_phi},
+        [{fun_explore, T1, ty_node:intersect(T2, S2), Ps},
+         {fun_explore, ty_node:difference(T1, S1), T2, Ps}]}]
+  end,
+  [{empty, T1}, {empty, T2} | Split].
 
 %% An arrow whose domain is disjoint from T1, or whose codomain contains T2,
 %% changes neither side of the split, so the search goes on with the next:
